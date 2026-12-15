@@ -222,21 +222,21 @@ class MainActivity : ComponentActivity() {
                 statusText = error.message ?: "Could not connect to ${device.name}."
             }
         }
+    }
 
-        private fun forgetCredentials(device: DiscoveredDevice) {
-            val endpoint = device.endpoint ?: return
-            lifecycleScope.launch(Dispatchers.IO) {
-                try {
-                    val credentialKey = device.credentialKey()
-                    credentialStore.forget(credentialKey)
-                    withContext(Dispatchers.Main) {
-                        savedCameraEndpoints = savedCameraEndpoints - credentialKey
-                        statusText = "Saved login removed for ${device.name}."
-                    }
-                } catch (error: Exception) {
-                    withContext(Dispatchers.Main) {
-                        statusText = error.message ?: "Could not remove the saved camera login."
-                    }
+    private fun forgetCredentials(device: DiscoveredDevice) {
+        val endpoint = device.endpoint ?: return
+        lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                val credentialKey = device.credentialKey()
+                credentialStore.forget(credentialKey)
+                withContext(Dispatchers.Main) {
+                    savedCameraEndpoints = savedCameraEndpoints - credentialKey
+                    statusText = "Saved login removed for ${device.name}."
+                }
+            } catch (error: Exception) {
+                withContext(Dispatchers.Main) {
+                    statusText = error.message ?: "Could not remove the saved camera login."
                 }
             }
         }
