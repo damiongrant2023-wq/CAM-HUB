@@ -67,6 +67,7 @@ class MainActivity : ComponentActivity() {
     private var devices by mutableStateOf(listOf<DiscoveredDevice>())
     private var isScanning by mutableStateOf(false)
     private var statusText by mutableStateOf("Ready to scan")
+    private var autoStreamAddress by mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -76,7 +77,9 @@ class MainActivity : ComponentActivity() {
                     devices = devices,
                     isScanning = isScanning,
                     statusText = statusText,
-                    onScan = ::startScan
+                    autoStreamAddress = autoStreamAddress,
+                    onScan = ::startScan,
+                    onConnectOnvif = ::connectOnvif
                 )
             }
         }
@@ -86,12 +89,15 @@ class MainActivity : ComponentActivity() {
         if (isScanning) return
         isScanning = true
         devices = emptyList()
+        autoStreamAddress = null
         statusText = "Scanning local network..."
 
         lifecycleScope.launch(Dispatchers.Main) {
             val scanner = DeviceScanner(this@MainActivity)
+            val discovered = mutableListOf<DiscoveredDevice>()
             val count = try {
                 scanner.scan { device ->
+                    synchronized(discovered) { discovered += device }
                     lifecycleScope.launch(Dispatchers.Main) {
                         devices = (devices + device).distinctBy {
                             "${it.address}|${it.protocol}|${it.endpoint.orEmpty()}"
@@ -102,14 +108,58 @@ class MainActivity : ComponentActivity() {
                 -1
             }
 
-            withContext(Dispatchers.Main) {
-                isScanning = false
-                statusText = when {
-                    count < 0 -> "Scan failed — check Wi-Fi and network permissions"
-                    count == 0 -> "No compatible cameras found"
-                    count == 1 -> "1 device found"
-                    else -> "$count devices found"
+            isScanning = false
+            statusText = when {
+                count < 0 -> "Scan failed — check Wi-Fi and network permissions"
+                count == 0 -> "No compatible cameras found"
+                count == 1 -> "1 device found; checking for a live stream..."
+                else -> "$count devices found; checking for a live stream..."
+            }
+            val cameras = synchronized(discovered) {
+                discovered.filter { it.protocol == "ONVIF" && !it.endpoint.isNullOrBlank() }
+            }
+            if (count >= 0 && cameras.isNotEmpty()) {
+                var authenticationRequired = false
+                var lastError: Exception? = null
+                for (camera in cameras) {
+                    try {
+                        val stream = withContext(Dispatchers.IO) {
+                            OnvifClient().getStreamUri(camera.endpoint!!, "", "")
+                        }
+                        autoStreamAddress = stream
+                        statusText = "Live feed connected: ${camera.name}"
+                        break
+                    } catch (_: OnvifAuthenticationException) {
+                        authenticationRequired = true
+                    } catch (error: Exception) {
+                        lastError = error
+                    }
                 }
+                if (autoStreamAddress == null) {
+                    statusText = when {
+                        authenticationRequired -> "Camera found; enter its credentials below to connect."
+                        lastError != null -> "Camera found, but automatic connection failed: ${lastError.message ?: "check camera support"}"
+                        else -> "Camera found, but no compatible stream was returned."
+                    }
+                }
+            } else if (count > 0) {
+                statusText = "Devices found, but none exposed an automatic ONVIF stream."
+            }
+        }
+    }
+
+    private fun connectOnvif(device: DiscoveredDevice, username: String, password: String) {
+        val endpoint = device.endpoint ?: return
+        lifecycleScope.launch(Dispatchers.Main) {
+            statusText = "Connecting to ${device.name}..."
+            try {
+                val stream = withContext(Dispatchers.IO) {
+                    OnvifClient().getStreamUri(endpoint, username, password)
+                }
+                autoStreamAddress = stream
+                statusText = "Live feed connected: ${device.name}"
+            } catch (error: Exception) {
+                statusText = error.message ?: "Could not connect to ${device.name}."
             }
         }
     }
@@ -140,8 +190,11 @@ fun Dashboard(
     devices: List<DiscoveredDevice>,
     isScanning: Boolean,
     statusText: String,
-    onScan: () -> Unit
+    autoStreamAddress: String?,
+    onScan: () -> Unit,
+    onConnectOnvif: (DiscoveredDevice, String, String) -> Unit
 ) {
+    LaunchedEffect(Unit) { onScan() }
     Surface(
         modifier = Modifier.fillMaxSize(),
         color = SurfaceGray
@@ -174,7 +227,13 @@ fun Dashboard(
                         onScan = onScan
                     )
                 }
-                item { LiveFeedSection() }
+                item {
+                    LiveFeedSection(
+                        devices = devices,
+                        autoStreamAddress = autoStreamAddress,
+                        onConnectOnvif = onConnectOnvif
+                    )
+                }
                 item {
                     Row(
                         modifier = Modifier
@@ -212,7 +271,11 @@ fun Dashboard(
 }
 
 @Composable
-private fun LiveFeedSection() {
+private fun LiveFeedSection(
+    devices: List<DiscoveredDevice>,
+    autoStreamAddress: String?,
+    onConnectOnvif: (DiscoveredDevice, String, String) -> Unit
+) {
     val context = LocalContext.current
     var streamAddress by remember { mutableStateOf("") }
     var username by remember { mutableStateOf("") }
@@ -247,6 +310,12 @@ private fun LiveFeedSection() {
             player.setMediaItem(MediaItem.fromUri(it))
             player.prepare()
             player.playWhenReady = true
+        }
+    }
+    LaunchedEffect(autoStreamAddress) {
+        if (!autoStreamAddress.isNullOrBlank()) {
+            streamUri = Uri.parse(autoStreamAddress)
+            playbackError = null
         }
     }
 
@@ -331,6 +400,15 @@ private fun LiveFeedSection() {
                     visualTransformation = PasswordVisualTransformation()
                 )
             }
+            devices.filter { it.protocol == "ONVIF" && !it.endpoint.isNullOrBlank() }.forEach { device ->
+                Button(
+                    onClick = { onConnectOnvif(device, username, password) },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text("CONNECT ${device.name.uppercase()}")
+                }
+            }
             Button(
                 onClick = {
                     try {
@@ -353,7 +431,7 @@ private fun LiveFeedSection() {
                 Text(text = it, color = Color(0xFFB3261E), fontSize = 13.sp)
             }
             Text(
-                text = "Credentials stay in memory only. Use a stream address provided by your camera or its official setup software.",
+                text = "Credentials stay in memory only. ONVIF cameras connect automatically when possible; protected cameras need their camera login.",
                 color = Muted,
                 fontSize = 12.sp
             )

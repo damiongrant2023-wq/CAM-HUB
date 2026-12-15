@@ -7,14 +7,17 @@ A local-network camera discovery prototype for Android.
 - Native Jetpack Compose dashboard
 - ONVIF WS-Discovery (UDP multicast, port 3702)
 - SSDP discovery (UDP multicast, port 1900)
+- Automatic ONVIF stream URI lookup and playback when the camera permits it
 - Live playback for camera-provided RTSP, HLS, DASH, and HTTP video stream URLs
 - Minimum Android 8.0 (API 26)
 - Compile SDK 35
 
-Live playback uses the stream URL and credentials supplied by the camera owner.
-The app does not discover credentials, bypass camera authorization, or connect
-to proprietary cloud services. Cameras that only work through a vendor app need
-an authorized vendor integration or must expose a compatible stream.
+The app scans the local Wi-Fi network on launch. ONVIF cameras that allow access
+without authentication are connected automatically; protected ONVIF cameras
+require the camera's username and password. Other cameras may be discoverable
+but need a compatible stream URL. The app does not guess credentials, bypass
+camera authorization, or connect to proprietary cloud services. Cloud-only
+cameras need an authorized vendor integration.
 
 ## Build on GitHub
 
