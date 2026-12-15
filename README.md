@@ -7,8 +7,14 @@ A local-network camera discovery prototype for Android.
 - Native Jetpack Compose dashboard
 - ONVIF WS-Discovery (UDP multicast, port 3702)
 - SSDP discovery (UDP multicast, port 1900)
+- Live playback for camera-provided RTSP, HLS, DASH, and HTTP video stream URLs
 - Minimum Android 8.0 (API 26)
 - Compile SDK 35
+
+Live playback uses the stream URL and credentials supplied by the camera owner.
+The app does not discover credentials, bypass camera authorization, or connect
+to proprietary cloud services. Cameras that only work through a vendor app need
+an authorized vendor integration or must expose a compatible stream.
 
 ## Build on GitHub
 

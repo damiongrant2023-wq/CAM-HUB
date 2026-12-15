@@ -1,5 +1,6 @@
 package com.camhub
 
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -20,6 +21,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -27,21 +29,36 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.lifecycleScope
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.ui.PlayerView
+import android.view.ViewGroup
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -142,58 +159,235 @@ fun Dashboard(
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.White)
             )
 
-            Column(
+            LazyColumn(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(horizontal = 20.dp)
+                    .padding(horizontal = 20.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+                contentPadding = PaddingValues(top = 18.dp, bottom = 24.dp)
             ) {
-                Spacer(Modifier.height(18.dp))
-                StatusCard(
-                    isScanning = isScanning,
-                    statusText = statusText,
-                    deviceCount = devices.size,
-                    onScan = onScan
-                )
-                Spacer(Modifier.height(22.dp))
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "DISCOVERED DEVICES",
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 13.sp,
-                        letterSpacing = 0.8.sp,
-                        color = Muted
-                    )
-                    Text(
-                        text = "${devices.size}",
-                        fontWeight = FontWeight.Bold,
-                        color = Blue
+                item {
+                    StatusCard(
+                        isScanning = isScanning,
+                        statusText = statusText,
+                        deviceCount = devices.size,
+                        onScan = onScan
                     )
                 }
-
-                Spacer(Modifier.height(10.dp))
-
-                if (devices.isEmpty() && !isScanning) {
-                    EmptyState(statusText)
-                } else {
-                    LazyColumn(
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                        contentPadding = PaddingValues(bottom = 24.dp)
+                item { LiveFeedSection() }
+                item {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        items(devices, key = {
-                            "${it.address}|${it.protocol}|${it.endpoint.orEmpty()}"
-                        }) { device ->
-                            DeviceCard(device)
-                        }
+                        Text(
+                            text = "DISCOVERED DEVICES",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                            letterSpacing = 0.8.sp,
+                            color = Muted
+                        )
+                        Text(
+                            text = "${devices.size}",
+                            fontWeight = FontWeight.Bold,
+                            color = Blue
+                        )
+                    }
+                }
+                if (devices.isEmpty() && !isScanning) {
+                    item { EmptyState("No devices discovered yet") }
+                } else {
+                    items(devices, key = {
+                        "${it.address}|${it.protocol}|${it.endpoint.orEmpty()}"
+                    }) { device ->
+                        DeviceCard(device)
                     }
                 }
             }
         }
     }
+}
+
+@Composable
+private fun LiveFeedSection() {
+    val context = LocalContext.current
+    var streamAddress by remember { mutableStateOf("") }
+    var username by remember { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
+    var streamUri by remember { mutableStateOf<Uri?>(null) }
+    var playbackError by remember { mutableStateOf<String?>(null) }
+    var inputError by remember { mutableStateOf<String?>(null) }
+    val currentPlaybackError by rememberUpdatedState<(String) -> Unit> {
+        playbackError = it
+    }
+
+    val player = remember {
+        ExoPlayer.Builder(context).build()
+    }
+    DisposableEffect(player) {
+        val listener = object : Player.Listener {
+            override fun onPlayerError(error: PlaybackException) {
+                currentPlaybackError("Could not play this stream (${error.errorCodeName}).")
+            }
+        }
+        player.addListener(listener)
+        onDispose {
+            player.removeListener(listener)
+            player.release()
+        }
+    }
+    LaunchedEffect(streamUri) {
+        player.stop()
+        player.clearMediaItems()
+        playbackError = null
+        streamUri?.let {
+            player.setMediaItem(MediaItem.fromUri(it))
+            player.prepare()
+            player.playWhenReady = true
+        }
+    }
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = Color.White),
+        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text(
+                text = "LIVE FEED",
+                fontWeight = FontWeight.Bold,
+                fontSize = 13.sp,
+                letterSpacing = 0.8.sp,
+                color = Ink
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(200.dp)
+                    .background(Color(0xFF101722), RoundedCornerShape(12.dp)),
+                contentAlignment = Alignment.Center
+            ) {
+                if (streamUri == null) {
+                    Text(
+                        text = "Enter a camera stream address to view live video",
+                        color = Color.White,
+                        fontSize = 13.sp,
+                        modifier = Modifier.padding(16.dp)
+                    )
+                } else {
+                    AndroidView(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color.Black, RoundedCornerShape(12.dp)),
+                        factory = { viewContext ->
+                            PlayerView(viewContext).apply {
+                                player = player
+                                useController = true
+                                layoutParams = ViewGroup.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.MATCH_PARENT
+                                )
+                            }
+                        },
+                        update = { it.player = player }
+                    )
+                }
+            }
+            OutlinedTextField(
+                value = streamAddress,
+                onValueChange = {
+                    streamAddress = it
+                    inputError = null
+                },
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text("RTSP / HLS / video URL") },
+                placeholder = { Text("rtsp://192.168.1.20:554/stream1") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                isError = inputError != null,
+                supportingText = inputError?.let { message -> ({ Text(message) }) }
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = username,
+                    onValueChange = { username = it },
+                    modifier = Modifier.weight(1f),
+                    label = { Text("Username (optional)") },
+                    singleLine = true
+                )
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = { password = it },
+                    modifier = Modifier.weight(1f),
+                    label = { Text("Password (optional)") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation()
+                )
+            }
+            Button(
+                onClick = {
+                    try {
+                        streamUri = createStreamUri(streamAddress, username, password)
+                        inputError = null
+                        playbackError = null
+                    } catch (error: IllegalArgumentException) {
+                        streamUri = null
+                        inputError = error.message ?: "Enter a valid stream URL."
+                    }
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Text(if (streamUri == null) "CONNECT TO STREAM" else "RECONNECT")
+            }
+            playbackError?.let {
+                Text(text = it, color = Color(0xFFB3261E), fontSize = 13.sp)
+            }
+            Text(
+                text = "Credentials stay in memory only. Use a stream address provided by your camera or its official setup software.",
+                color = Muted,
+                fontSize = 12.sp
+            )
+        }
+    }
+}
+
+private fun createStreamUri(address: String, username: String, password: String): Uri {
+    val input = address.trim()
+    val uri = Uri.parse(input)
+    val scheme = uri.scheme?.lowercase()
+    require(scheme in setOf("rtsp", "http", "https")) {
+        "Use an RTSP, HTTP, or HTTPS stream URL."
+    }
+    val authority = uri.encodedAuthority
+    require(!authority.isNullOrBlank() && !authority.contains('@')) {
+        "Enter the stream URL without embedded login details; use the username and password fields."
+    }
+    val streamPath = uri.encodedPath.orEmpty()
+    require(scheme != "rtsp" || streamPath.isNotEmpty()) {
+        "The RTSP URL must include the camera's stream path."
+    }
+    val credentials = if (username.isNotBlank() || password.isNotBlank()) {
+        "${Uri.encode(username)}:${Uri.encode(password)}@"
+    } else {
+        ""
+    }
+    return Uri.Builder()
+        .scheme(scheme)
+        .encodedAuthority(credentials + authority)
+        .encodedPath(uri.encodedPath)
+        .encodedQuery(uri.encodedQuery)
+        .encodedFragment(uri.encodedFragment)
+        .build()
 }
 
 @Composable
