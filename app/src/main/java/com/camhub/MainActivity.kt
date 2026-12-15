@@ -288,7 +288,7 @@ private fun LiveFeedSection() {
                             .background(Color.Black, RoundedCornerShape(12.dp)),
                         factory = { viewContext ->
                             PlayerView(viewContext).apply {
-                                player = player
+                                this.player = player
                                 useController = true
                                 layoutParams = ViewGroup.LayoutParams(
                                     ViewGroup.LayoutParams.MATCH_PARENT,
