@@ -79,51 +79,142 @@ class OnvifClient {
         username: String,
         password: String
     ): String {
+        val securityHeader = if (username.isNotBlank()) {
+            usernameToken(username, password)
+        } else {
+            ""
+        }
+        val envelope = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"
+              xmlns:tds="http://www.onvif.org/ver10/device/wsdl"
+              xmlns:trt="http://www.onvif.org/ver10/media/wsdl"
+              xmlns:tt="http://www.onvif.org/ver10/schema"
+              xmlns:wsse="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd"
+              xmlns:wsu="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd">
+              <s:Header>$securityHeader</s:Header>
+              <s:Body>$body</s:Body>
+            </s:Envelope>
+        """.trimIndent()
+
+        var result = post(endpoint, action, envelope)
+        if (result.code == HttpURLConnection.HTTP_UNAUTHORIZED && username.isNotBlank()) {
+            val challenge = result.authenticateHeader
+                ?.takeIf { it.startsWith("Digest ", ignoreCase = true) }
+                ?.let(::parseDigestChallenge)
+            if (challenge != null) {
+                val authorization = digestAuthorization(endpoint, username, password, challenge)
+                result = post(endpoint, action, envelope, authorization)
+            }
+        }
+
+        if (result.code == HttpURLConnection.HTTP_UNAUTHORIZED || result.body.contains("NotAuthorized")) {
+            if (username.isNotBlank()) {
+                throw IllegalStateException("Camera rejected the supplied ONVIF credentials.")
+            }
+            throw OnvifAuthenticationException()
+        }
+        if (result.code !in 200..299) {
+            throw IllegalStateException("Camera ONVIF request failed (HTTP ${result.code}).")
+        }
+        return result.body
+    }
+
+    private data class SoapResponse(
+        val code: Int,
+        val body: String,
+        val authenticateHeader: String?
+    )
+
+    private fun post(
+        endpoint: String,
+        action: String,
+        envelope: String,
+        authorization: String? = null
+    ): SoapResponse {
         val connection = (URL(endpoint).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             connectTimeout = 5000
             readTimeout = 7000
+            instanceFollowRedirects = false
             doOutput = true
             setRequestProperty("Content-Type", "application/soap+xml; charset=utf-8; action=\"$action\"")
+            if (authorization != null) setRequestProperty("Authorization", authorization)
         }
         try {
-            val securityHeader = if (username.isNotBlank()) {
-                usernameToken(username, password)
-            } else {
-                ""
-            }
-            val envelope = """
-                <?xml version="1.0" encoding="UTF-8"?>
-                <s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"
-                  xmlns:tds="http://www.onvif.org/ver10/device/wsdl"
-                  xmlns:trt="http://www.onvif.org/ver10/media/wsdl"
-                  xmlns:tt="http://www.onvif.org/ver10/schema"
-                  xmlns:wsse="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd"
-                  xmlns:wsu="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd">
-                  <s:Header>$securityHeader</s:Header>
-                  <s:Body>$body</s:Body>
-                </s:Envelope>
-            """.trimIndent()
-
             connection.outputStream.use { it.write(envelope.toByteArray(Charsets.UTF_8)) }
-            val responseCode = connection.responseCode
-            val response = (if (responseCode in 200..299) {
-                connection.inputStream
-            } else {
-                connection.errorStream
-            })?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-
-            if (responseCode == HttpURLConnection.HTTP_UNAUTHORIZED || response.contains("NotAuthorized")) {
-                throw OnvifAuthenticationException()
-            }
-            if (responseCode !in 200..299) {
-                throw IllegalStateException("Camera ONVIF request failed (HTTP $responseCode).")
-            }
-            return response
+            val code = connection.responseCode
+            val body = (if (code in 200..299) connection.inputStream else connection.errorStream)
+                ?.bufferedReader(Charsets.UTF_8)
+                ?.use { it.readText() }
+                .orEmpty()
+            return SoapResponse(code, body, connection.getHeaderField("WWW-Authenticate"))
         } finally {
             connection.disconnect()
         }
     }
+
+    private fun parseDigestChallenge(header: String): Map<String, String> =
+        Regex("""(\w+)\s*=\s*(?:"([^"]*)"|([^,\s]+))""")
+            .findAll(header.removePrefix("Digest "))
+            .associate { match ->
+                match.groupValues[1].lowercase() to
+                    (match.groupValues[2].ifEmpty { match.groupValues[3] })
+            }
+
+    private fun digestAuthorization(
+        endpoint: String,
+        username: String,
+        password: String,
+        challenge: Map<String, String>
+    ): String {
+        val realm = challenge["realm"] ?: throw IllegalStateException("Invalid camera authentication challenge.")
+        val nonce = challenge["nonce"] ?: throw IllegalStateException("Invalid camera authentication challenge.")
+        val advertisedQop = challenge["qop"]
+            ?.split(',')
+            ?.map(String::trim)
+        val qop = advertisedQop?.firstOrNull { it.equals("auth", ignoreCase = true) }
+        require(advertisedQop == null || qop != null) {
+            "Camera uses an unsupported HTTP authentication quality of protection."
+        }
+        val algorithm = challenge["algorithm"]?.uppercase() ?: "MD5"
+        require(algorithm == "MD5" || algorithm == "MD5-SESS") {
+            "Camera uses an unsupported HTTP authentication algorithm."
+        }
+        val requestUri = URL(endpoint).let { url ->
+            url.file.ifEmpty { "/" }
+        }
+        val cnonce = UUID.randomUUID().toString().replace("-", "")
+        val nonceCount = "00000001"
+        val ha1 = md5("$username:$realm:$password")
+        val sessionHa1 = if (algorithm == "MD5-SESS") md5("$ha1:$nonce:$cnonce") else ha1
+        val ha2 = md5("POST:$requestUri")
+        val response = if (qop != null) {
+            md5("$sessionHa1:$nonce:$nonceCount:$cnonce:$qop:$ha2")
+        } else {
+            md5("$sessionHa1:$nonce:$ha2")
+        }
+
+        return buildString {
+            append("Digest username=\"${escapeHeader(username)}\", ")
+            append("realm=\"${escapeHeader(realm)}\", ")
+            append("nonce=\"${escapeHeader(nonce)}\", ")
+            append("uri=\"${escapeHeader(requestUri)}\", ")
+            append("response=\"$response\", algorithm=$algorithm")
+            challenge["opaque"]?.let { append(", opaque=\"${escapeHeader(it)}\"") }
+            if (qop != null) {
+                append(", qop=$qop, nc=$nonceCount, cnonce=\"$cnonce\"")
+            }
+        }
+    }
+
+    private fun md5(value: String): String =
+        MessageDigest.getInstance("MD5")
+            .digest(value.toByteArray(Charsets.ISO_8859_1))
+            .joinToString("") { "%02x".format(it) }
+
+    private fun escapeHeader(value: String): String =
+        value.replace("\\", "\\\\").replace("\"", "\\\"")
 
     private fun usernameToken(username: String, password: String): String {
         val nonce = ByteArray(20).also { java.security.SecureRandom().nextBytes(it) }

@@ -14,7 +14,8 @@ A local-network camera discovery prototype for Android.
 
 The app scans the local Wi-Fi network on launch. ONVIF cameras that allow access
 without authentication are connected automatically; protected ONVIF cameras
-require the camera's username and password. Other cameras may be discoverable
+require the camera's username and password, which are used for ONVIF and the
+camera's RTSP stream during the session only. Other cameras may be discoverable
 but need a compatible stream URL. The app does not guess credentials, bypass
 camera authorization, or connect to proprietary cloud services. Cloud-only
 cameras need an authorized vendor integration.

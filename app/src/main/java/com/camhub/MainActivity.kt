@@ -156,7 +156,7 @@ class MainActivity : ComponentActivity() {
                 val stream = withContext(Dispatchers.IO) {
                     OnvifClient().getStreamUri(endpoint, username, password)
                 }
-                autoStreamAddress = stream
+                autoStreamAddress = stream.withRtspCredentials(endpoint, username, password)
                 statusText = "Live feed connected: ${device.name}"
             } catch (error: Exception) {
                 statusText = error.message ?: "Could not connect to ${device.name}."
@@ -466,6 +466,20 @@ private fun createStreamUri(address: String, username: String, password: String)
         .encodedQuery(uri.encodedQuery)
         .encodedFragment(uri.encodedFragment)
         .build()
+}
+
+private fun String.withRtspCredentials(
+    deviceServiceUrl: String,
+    username: String,
+    password: String
+): String {
+    if (username.isBlank()) return this
+    val stream = Uri.parse(this)
+    if (stream.encodedAuthority.isNullOrBlank() || stream.encodedAuthority!!.contains('@')) return this
+    val deviceHost = Uri.parse(deviceServiceUrl).host
+    if (!stream.host.equals(deviceHost, ignoreCase = true)) return this
+    val authority = "${Uri.encode(username)}:${Uri.encode(password)}@${stream.encodedAuthority}"
+    return stream.buildUpon().encodedAuthority(authority).build().toString()
 }
 
 @Composable
