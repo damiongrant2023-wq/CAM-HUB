@@ -15,7 +15,8 @@ data class DiscoveredDevice(
     val name: String,
     val address: String,
     val protocol: String,
-    val endpoint: String?
+    val endpoint: String?,
+    val stableId: String? = null
 )
 
 private data class DiscoveryReply(
@@ -66,7 +67,8 @@ class DeviceScanner(private val context: Context) {
                 name = server.trim().ifEmpty { "UPnP device" },
                 address = reply.address,
                 protocol = "SSDP",
-                endpoint = endpoint
+                endpoint = endpoint,
+                stableId = headers["USN"]?.substringBefore("::")?.trim()
             )
             addFound(found, device, onDevice)
         }
@@ -98,11 +100,16 @@ class DeviceScanner(private val context: Context) {
                 ?.groupValues?.get(1)
                 ?.split(Regex("\\s+"))
                 ?.firstOrNull()
+            val stableId = Regex(
+                """<(?:\w+:)?EndpointReference\b[\s\S]*?<(?:\w+:)?Address\b[^>]*>([^<]+)""",
+                RegexOption.IGNORE_CASE
+            ).find(text)?.groupValues?.get(1)?.trim()
             val device = DiscoveredDevice(
                 name = "ONVIF camera",
                 address = reply.address,
                 protocol = "ONVIF",
-                endpoint = xAddrs
+                endpoint = xAddrs,
+                stableId = stableId
             )
             addFound(found, device, onDevice)
         }

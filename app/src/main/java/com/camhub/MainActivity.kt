@@ -27,11 +27,13 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -52,6 +54,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
@@ -68,6 +73,8 @@ class MainActivity : ComponentActivity() {
     private var isScanning by mutableStateOf(false)
     private var statusText by mutableStateOf("Ready to scan")
     private var autoStreamAddress by mutableStateOf<String?>(null)
+    private var savedCameraEndpoints by mutableStateOf(setOf<String>())
+    private val credentialStore by lazy { CameraCredentialStore(applicationContext) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -78,8 +85,10 @@ class MainActivity : ComponentActivity() {
                     isScanning = isScanning,
                     statusText = statusText,
                     autoStreamAddress = autoStreamAddress,
+                    savedCameraEndpoints = savedCameraEndpoints,
                     onScan = ::startScan,
-                    onConnectOnvif = ::connectOnvif
+                    onConnectOnvif = ::connectOnvif,
+                    onForgetCredentials = ::forgetCredentials
                 )
             }
         }
@@ -118,15 +127,31 @@ class MainActivity : ComponentActivity() {
             val cameras = synchronized(discovered) {
                 discovered.filter { it.protocol == "ONVIF" && !it.endpoint.isNullOrBlank() }
             }
+            savedCameraEndpoints = withContext(Dispatchers.IO) {
+                cameras.mapNotNull { camera ->
+                    camera.credentialKey().takeIf(credentialStore::hasSavedLogin)
+                }.toSet()
+            }
             if (count >= 0 && cameras.isNotEmpty()) {
                 var authenticationRequired = false
                 var lastError: Exception? = null
                 for (camera in cameras) {
                     try {
-                        val stream = withContext(Dispatchers.IO) {
-                            OnvifClient().getStreamUri(camera.endpoint!!, "", "")
+                        val credentials = withContext(Dispatchers.IO) {
+                            credentialStore.load(camera.credentialKey())
                         }
-                        autoStreamAddress = stream
+                        val stream = withContext(Dispatchers.IO) {
+                            OnvifClient().getStreamUri(
+                                camera.endpoint!!,
+                                credentials?.username.orEmpty(),
+                                credentials?.password.orEmpty()
+                            )
+                        }
+                        autoStreamAddress = stream.withRtspCredentials(
+                            camera.endpoint!!,
+                            credentials?.username.orEmpty(),
+                            credentials?.password.orEmpty()
+                        )
                         statusText = "Live feed connected: ${camera.name}"
                         break
                     } catch (_: OnvifAuthenticationException) {
@@ -148,7 +173,12 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun connectOnvif(device: DiscoveredDevice, username: String, password: String) {
+    private fun connectOnvif(
+        device: DiscoveredDevice,
+        username: String,
+        password: String,
+        rememberCredentials: Boolean
+    ) {
         val endpoint = device.endpoint ?: return
         lifecycleScope.launch(Dispatchers.Main) {
             statusText = "Connecting to ${device.name}..."
@@ -156,14 +186,65 @@ class MainActivity : ComponentActivity() {
                 val stream = withContext(Dispatchers.IO) {
                     OnvifClient().getStreamUri(endpoint, username, password)
                 }
+                var loginSaved = false
+                var persistenceError: String? = null
+                val credentialKey = device.credentialKey()
+                if (rememberCredentials && username.isNotBlank()) {
+                    try {
+                        withContext(Dispatchers.IO) {
+                            credentialStore.save(credentialKey, username, password)
+                        }
+                        loginSaved = true
+                    } catch (error: Exception) {
+                        persistenceError = error.message ?: "storage error"
+                    }
+                } else if (!rememberCredentials) {
+                    try {
+                        withContext(Dispatchers.IO) {
+                            if (credentialStore.hasSavedLogin(credentialKey)) {
+                                credentialStore.forget(credentialKey)
+                            }
+                        }
+                    } catch (error: Exception) {
+                        persistenceError = error.message ?: "storage error"
+                    }
+                }
+                if (loginSaved) {
+                    savedCameraEndpoints = savedCameraEndpoints + credentialKey
+                } else if (!rememberCredentials) {
+                    savedCameraEndpoints = savedCameraEndpoints - credentialKey
+                }
                 autoStreamAddress = stream.withRtspCredentials(endpoint, username, password)
-                statusText = "Live feed connected: ${device.name}"
+                statusText = persistenceError?.let {
+                    "Live feed connected, but login could not be saved: $it"
+                } ?: "Live feed connected: ${device.name}"
             } catch (error: Exception) {
                 statusText = error.message ?: "Could not connect to ${device.name}."
             }
         }
+
+        private fun forgetCredentials(device: DiscoveredDevice) {
+            val endpoint = device.endpoint ?: return
+            lifecycleScope.launch(Dispatchers.IO) {
+                try {
+                    val credentialKey = device.credentialKey()
+                    credentialStore.forget(credentialKey)
+                    withContext(Dispatchers.Main) {
+                        savedCameraEndpoints = savedCameraEndpoints - credentialKey
+                        statusText = "Saved login removed for ${device.name}."
+                    }
+                } catch (error: Exception) {
+                    withContext(Dispatchers.Main) {
+                        statusText = error.message ?: "Could not remove the saved camera login."
+                    }
+                }
+            }
+        }
     }
 }
+
+private fun DiscoveredDevice.credentialKey(): String =
+    stableId?.takeIf(String::isNotBlank) ?: endpoint ?: address
 
 private val Ink = Color(0xFF152238)
 private val Blue = Color(0xFF1769E0)
@@ -191,10 +272,20 @@ fun Dashboard(
     isScanning: Boolean,
     statusText: String,
     autoStreamAddress: String?,
+    savedCameraEndpoints: Set<String>,
     onScan: () -> Unit,
-    onConnectOnvif: (DiscoveredDevice, String, String) -> Unit
+    onConnectOnvif: (DiscoveredDevice, String, String, Boolean) -> Unit,
+    onForgetCredentials: (DiscoveredDevice) -> Unit
 ) {
     LaunchedEffect(Unit) { onScan() }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) onScan()
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     Surface(
         modifier = Modifier.fillMaxSize(),
         color = SurfaceGray
@@ -231,7 +322,9 @@ fun Dashboard(
                     LiveFeedSection(
                         devices = devices,
                         autoStreamAddress = autoStreamAddress,
-                        onConnectOnvif = onConnectOnvif
+                        savedCameraEndpoints = savedCameraEndpoints,
+                        onConnectOnvif = onConnectOnvif,
+                        onForgetCredentials = onForgetCredentials
                     )
                 }
                 item {
@@ -274,12 +367,15 @@ fun Dashboard(
 private fun LiveFeedSection(
     devices: List<DiscoveredDevice>,
     autoStreamAddress: String?,
-    onConnectOnvif: (DiscoveredDevice, String, String) -> Unit
+    savedCameraEndpoints: Set<String>,
+    onConnectOnvif: (DiscoveredDevice, String, String, Boolean) -> Unit,
+    onForgetCredentials: (DiscoveredDevice) -> Unit
 ) {
     val context = LocalContext.current
     var streamAddress by remember { mutableStateOf("") }
     var username by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
+    var rememberLogin by remember { mutableStateOf(true) }
     var streamUri by remember { mutableStateOf<Uri?>(null) }
     var playbackError by remember { mutableStateOf<String?>(null) }
     var inputError by remember { mutableStateOf<String?>(null) }
@@ -400,13 +496,30 @@ private fun LiveFeedSection(
                     visualTransformation = PasswordVisualTransformation()
                 )
             }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Checkbox(
+                    checked = rememberLogin,
+                    onCheckedChange = { rememberLogin = it }
+                )
+                Text("Remember login encrypted on this phone", fontSize = 13.sp, color = Muted)
+            }
             devices.filter { it.protocol == "ONVIF" && !it.endpoint.isNullOrBlank() }.forEach { device ->
-                Button(
-                    onClick = { onConnectOnvif(device, username, password) },
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Text("CONNECT ${device.name.uppercase()}")
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Button(
+                        onClick = { onConnectOnvif(device, username, password, rememberLogin) },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text("CONNECT ${device.name.uppercase()}")
+                    }
+                    device.credentialKey().takeIf { it in savedCameraEndpoints }?.let {
+                        TextButton(onClick = { onForgetCredentials(device) }) {
+                            Text("FORGET SAVED LOGIN", color = Muted)
+                        }
+                    }
                 }
             }
             Button(
@@ -431,7 +544,7 @@ private fun LiveFeedSection(
                 Text(text = it, color = Color(0xFFB3261E), fontSize = 13.sp)
             }
             Text(
-                text = "Credentials stay in memory only. ONVIF cameras connect automatically when possible; protected cameras need their camera login.",
+                text = "Saved camera logins are encrypted with Android Keystore and can be forgotten here. They are never uploaded.",
                 color = Muted,
                 fontSize = 12.sp
             )
